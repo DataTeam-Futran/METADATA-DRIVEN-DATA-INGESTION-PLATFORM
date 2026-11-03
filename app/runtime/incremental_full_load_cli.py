@@ -452,6 +452,10 @@ def main() -> int:
             target_connector, args.target_schema, table_name,
             args.watermark_column,
         )
+
+    # Refresh metadata after target-table creation, primary-key alignment, and
+    # watermark-column creation so the schema shown before confirmation is final.
+    preparations = executor.prepare_target_tables(args.source_schema, args.target_schema, selected)
     _print_target_preparation(preparations, args.target_schema)
     prep_by_table = {item.table_name: item for item in preparations}
     summary: list[list[str]] = []

@@ -1,3 +1,23 @@
 {
-    "python.terminal.useEnvFile": true
+  "python.terminal.useEnvFile": true,
+  "python.defaultInterpreterPath": "${workspaceFolder}\\.venv\\Scripts\\python.exe",
+  "workbench.colorTheme": "Default Dark Modern",
+  "workbench.iconTheme": "material-icon-theme",
+  "workbench.activityBar.location": "default",
+  "workbench.statusBar.visible": true,
+  "workbench.tree.indent": 12,
+  "editor.renderWhitespace": "selection",
+  "editor.bracketPairColorization.enabled": true,
+  "editor.guides.bracketPairs": true,
+  "workbench.colorCustomizations": {
+    "activityBar.activeBorder": "#007ACC",
+    "activityBar.activeBackground": "#007ACC33",
+    "editorGroup.border": "#007ACC",
+    "focusBorder": "#007ACC",
+    "sash.hoverBorder": "#007ACC",
+    "panel.border": "#007ACC",
+    "statusBar.border": "#007ACC",
+    "statusBar.background": "#007ACC",
+    "statusBar.foreground": "#FFFFFF"
+  }
 }

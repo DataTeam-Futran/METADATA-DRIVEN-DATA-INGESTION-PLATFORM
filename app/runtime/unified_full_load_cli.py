@@ -50,6 +50,27 @@ from scripts.metadata.capture_dataset_schema import (
 
 logger = logging.getLogger(__name__)
 
+_FULL_LOAD_EXCLUDED_COLUMNS = {
+    "last_modified_date",
+    "watermark_id",
+    "lastmodifieddate",
+    "watermarkid",
+}
+
+
+def _full_load_columns(columns: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Exclude incremental-only columns from governed full-load metadata."""
+    return [
+        column for column in columns
+        if "".join(
+            str(column.get("column_name", column.get("field_name", "")))
+            .strip()
+            .casefold()
+            .split()
+        ).replace("_", "")
+        not in _FULL_LOAD_EXCLUDED_COLUMNS
+    ]
+
 
 def _normalize_columns(columns: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """Normalize connector column metadata while retaining supported attributes."""
@@ -430,6 +451,204 @@ def _resolve_mapping_set(cursor: Any, requested_id: int | None) -> int:
     return int(rows[0][0])
 
 
+def _ensure_mapping_field_records(
+    cursor: Any,
+    *,
+    tenant_id: int,
+    mapping_version_id: int,
+    source_fields: list[dict[str, Any]],
+    target_fields: list[dict[str, Any]],
+    batch_size: int,
+    mapping_id: int,
+) -> None:
+    """Restore only missing field mappings for a reused mapping version."""
+    source_by_name = {str(field["field_name"]).strip(): field for field in source_fields}
+    target_by_name = {str(field["field_name"]).strip(): field for field in target_fields}
+
+    missing_target = sorted(name for name in source_by_name if name not in target_by_name)
+    if missing_target:
+        raise ValueError(
+            "Target schema metadata is missing source fields: "
+            + ", ".join(missing_target)
+        )
+
+    # Reconcile mappings for this table mapping version. When the source
+    # schema gains a new column, refresh all mappings for this table from the
+    # current source and target metadata. Both mapping tables are scoped to
+    # mapping_version_id, so mappings for every other table remain unchanged.
+    expected_pairs = set()
+    for source_name, source_field in source_by_name.items():
+        target_field = target_by_name[source_name]
+        source_type = source_field.get("native_datatype_id")
+        target_type = target_field.get("native_datatype_id")
+        if source_type is not None and target_type is not None and source_type != target_type:
+            raise ValueError(
+                f"Field {source_name!r} has incompatible source/target native datatypes."
+            )
+        expected_pairs.add((
+            source_name.strip().casefold(),
+            target_field["field_name"].strip().casefold(),
+        ))
+
+    cursor.execute(
+        """
+        SELECT LOWER(sf.field_name), LOWER(tf.field_name)
+        FROM map.mapping_field AS mf
+        JOIN map.mapping_field_input AS mfi
+          ON mfi.mapping_field_id = mf.mapping_field_id
+         AND mfi.tenant_id = mf.tenant_id
+        JOIN catalog.dataset_field AS sf
+          ON sf.field_id = mfi.source_field_id
+         AND sf.tenant_id = mfi.tenant_id
+        JOIN catalog.dataset_field AS tf
+          ON tf.field_id = mf.target_field_id
+         AND tf.tenant_id = mf.tenant_id
+        WHERE mf.tenant_id = %s
+          AND mf.mapping_version_id = %s;
+        """,
+        (tenant_id, mapping_version_id),
+    )
+    existing_rows = cursor.fetchall()
+    existing_pairs = {
+        (str(source_name).strip().casefold(), str(target_name).strip().casefold())
+        for source_name, target_name in existing_rows
+    }
+
+    # Compare both names and physical row count. A duplicate mapping can still
+    # look identical after converting rows to a set and must trigger refresh.
+    if existing_pairs != expected_pairs or len(existing_rows) != len(expected_pairs):
+        # Delete the child table before the parent mapping table. The delete is
+        # scoped only to this mapping_version_id (the specific table mapping).
+        cursor.execute(
+            """
+            DELETE FROM map.mapping_field_input AS mfi
+            WHERE mfi.tenant_id = %s
+              AND mfi.mapping_field_id IN (
+                  SELECT mf.mapping_field_id
+                  FROM map.mapping_field AS mf
+                  WHERE mf.tenant_id = %s
+                    AND mf.mapping_version_id = %s
+              );
+            """,
+            (tenant_id, tenant_id, mapping_version_id),
+        )
+        cursor.execute(
+            """
+            DELETE FROM map.mapping_field
+            WHERE tenant_id = %s
+              AND mapping_version_id = %s;
+            """,
+            (tenant_id, mapping_version_id),
+        )
+        logger.info(
+            "Table mapping refreshed | tenant_id=%s mapping_version_id=%s "
+            "old_columns=%s new_columns=%s",
+            tenant_id, mapping_version_id, len(existing_pairs), len(expected_pairs)
+        )
+
+        for source_name in sorted(
+            source_by_name,
+            key=lambda name: source_by_name[name]["ordinal_no"],
+        ):
+            source_field = source_by_name[source_name]
+            target_field = target_by_name[source_name]
+            cursor.execute(
+                """
+                INSERT INTO map.mapping_field (
+                    tenant_id, mapping_version_id, target_field_id,
+                    mapping_type_code, null_rule_code, key_role_code,
+                    scd_behavior_code, ordinal_no
+                )
+                VALUES (%s, %s, %s, 'DIRECT', 'KEEP', 'NONE', 'NA', %s)
+                RETURNING mapping_field_id;
+                """,
+                (
+                    tenant_id, mapping_version_id, target_field["field_id"],
+                    source_field["ordinal_no"],
+                ),
+            )
+            mapping_field_id = int(cursor.fetchone()[0])
+            cursor.execute(
+                """
+                INSERT INTO map.mapping_field_input (
+                    tenant_id, mapping_field_id, source_field_id,
+                    source_alias, input_role_code, ordinal_no
+                )
+                VALUES (%s, %s, %s, 'src', 'PRIMARY', 1);
+                """,
+                (tenant_id, mapping_field_id, source_field["field_id"]),
+            )
+
+    cursor.execute(
+        """
+        SELECT COUNT(*)
+        FROM map.mapping_field
+        WHERE tenant_id = %s
+          AND mapping_version_id = %s;
+        """,
+        (tenant_id, mapping_version_id),
+    )
+    reconciled_count = int(cursor.fetchone()[0])
+    if reconciled_count != len(expected_pairs):
+        raise RuntimeError(
+            "Mapping reconciliation count mismatch for mapping_version_id="
+            f"{mapping_version_id}: expected {len(expected_pairs)}, "
+            f"found {reconciled_count}."
+        )
+    logger.info(
+        "Table mapping reconciled | tenant_id=%s mapping_version_id=%s "
+        "column_mappings=%s",
+        tenant_id, mapping_version_id, reconciled_count,
+    )
+
+    cursor.execute(
+        """
+        SELECT 1 FROM ingest.load_config
+        WHERE mapping_version_id = %s
+        LIMIT 1 FOR UPDATE;
+        """,
+        (mapping_version_id,),
+    )
+    if cursor.fetchone() is None:
+        cursor.execute(
+            """
+            INSERT INTO ingest.load_config (
+                mapping_version_id, load_type_code, batch_size,
+                truncate_before_load, is_active
+            )
+            VALUES (%s, 'FULL_LOAD', %s, TRUE, TRUE);
+            """,
+            (mapping_version_id, batch_size),
+        )
+
+    cursor.execute(
+        """
+        SELECT 1 FROM ingest.target_load_config
+        WHERE mapping_version_id = %s AND tenant_id = %s
+        LIMIT 1 FOR UPDATE;
+        """,
+        (mapping_version_id, tenant_id),
+    )
+    if cursor.fetchone() is None:
+        cursor.execute(
+            """
+            INSERT INTO ingest.target_load_config (
+                mapping_version_id, tenant_id, load_method_code, commit_size,
+                auto_create_target, alter_target_policy_code,
+                transaction_mode_code, write_timeout_seconds,
+                target_prepare_action_code, target_schema_policy_code,
+                constraint_apply_policy_code, index_apply_policy_code
+            )
+            VALUES (
+                %s, %s, 'AUTO', NULL, FALSE, 'BLOCK', 'AUTO', 600,
+                'TRUNCATE', 'CREATE_IF_MISSING',
+                'APPLY_AFTER_LOAD', 'APPLY_AFTER_LOAD'
+            );
+            """,
+            (mapping_version_id, tenant_id),
+        )
+
+
 def _create_mapping_and_pipeline(
     cursor: Any,
     *,
@@ -489,8 +708,11 @@ def _create_mapping_and_pipeline(
         "target_schema_version_id": target_schema_version_id,
         "datatype_mapping_set_id": datatype_mapping_set_id,
         "strategy": "TRUNCATE_INSERT",
+        # Column IDs change after schema alterations. Keep the mapping hash
+        # stable for the same logical source/target columns and use schema
+        # versions only to track metadata lineage.
         "fields": [
-            [name, source_by_name[name]["field_id"], target_by_name[name]["field_id"]]
+            [name, target_by_name[name]["field_name"]]
             for name in source_by_name
         ],
     }
@@ -544,113 +766,170 @@ def _create_mapping_and_pipeline(
         mapping_version_id = int(version_row[0])
         mapping_status = str(version_row[1])
         created = False
-    else:
+        # Rebind the existing logical mapping to the latest source/target schema
+        # metadata IDs. Column names remain the reconciliation identity, while
+        # schema field IDs are refreshed after ALTER TABLE.
         cursor.execute(
-            "SELECT COALESCE(MAX(version_no), 0) + 1 "
-            "FROM map.mapping_version WHERE mapping_id = %s;",
+            """
+            UPDATE map.mapping_version
+               SET primary_source_schema_version_id = %s,
+                   target_schema_version_id = %s,
+                   updated_at = now()
+             WHERE mapping_version_id = %s
+               AND tenant_id = %s;
+            """,
+            (
+                source_schema_version_id,
+                target_schema_version_id,
+                mapping_version_id,
+                tenant_id,
+            ),
+        )
+    else:
+        # A changed source schema may add only one column. Reuse the latest
+        # DRAFT mapping instead of creating every field mapping again.
+        cursor.execute(
+            """
+            SELECT mapping_version_id, status_code
+            FROM map.mapping_version
+            WHERE mapping_id = %s AND status_code = 'DRAFT'
+            ORDER BY version_no DESC
+            LIMIT 1
+            FOR UPDATE;
+            """,
             (mapping_id,),
         )
-        mapping_version_no = int(cursor.fetchone()[0])
-        cursor.execute(
-            """
-            INSERT INTO map.mapping_version (
-                tenant_id, mapping_id, version_no,
-                primary_source_dataset_id,
-                primary_source_schema_version_id, target_dataset_id,
-                target_schema_version_id, datatype_mapping_set_id,
-                load_type_code, load_strategy_code, status_code, config_hash
-            )
-            VALUES (%s, %s, %s, %s, %s, %s, %s, %s,
-                    'FULL', 'TRUNCATE_INSERT', 'DRAFT', %s)
-            RETURNING mapping_version_id;
-            """,
-            (
-                tenant_id,
-                mapping_id,
-                mapping_version_no,
-                source_dataset_id,
-                source_schema_version_id,
-                target_dataset_id,
-                target_schema_version_id,
-                datatype_mapping_set_id,
-                mapping_hash,
-            ),
-        )
-        mapping_version_id = int(cursor.fetchone()[0])
-        mapping_status = "DRAFT"
-        created = True
-        cursor.execute(
-            """
-            INSERT INTO map.mapping_source (
-                tenant_id, mapping_version_id, dataset_id, schema_version_id,
-                source_alias, sequence_no, is_primary
-            )
-            VALUES (%s, %s, %s, %s, 'src', 1, TRUE);
-            """,
-            (
-                tenant_id,
-                mapping_version_id,
-                source_dataset_id,
-                source_schema_version_id,
-            ),
-        )
-        for source_name, source_field in source_by_name.items():
-            target_field = target_by_name[source_name]
+        draft_row = cursor.fetchone()
+        if draft_row is not None:
+            mapping_version_id = int(draft_row[0])
+            mapping_status = str(draft_row[1])
+            created = False
             cursor.execute(
                 """
-                INSERT INTO map.mapping_field (
-                    tenant_id, mapping_version_id, target_field_id,
-                    mapping_type_code, null_rule_code, key_role_code,
-                    scd_behavior_code, ordinal_no
+                UPDATE map.mapping_version
+                   SET primary_source_schema_version_id = %s,
+                       target_schema_version_id = %s,
+                       config_hash = %s,
+                       updated_at = now()
+                 WHERE mapping_version_id = %s
+                   AND tenant_id = %s
+                   AND status_code = 'DRAFT'
+                """,
+                (
+                    source_schema_version_id,
+                    target_schema_version_id,
+                    mapping_hash,
+                    mapping_version_id,
+                    tenant_id,
+                ),
+            )
+            cursor.execute(
+                """
+                UPDATE map.mapping_source
+                   SET dataset_id = %s,
+                       schema_version_id = %s
+                 WHERE tenant_id = %s
+                   AND mapping_version_id = %s
+                   AND is_primary;
+                """,
+                (
+                    source_dataset_id,
+                    source_schema_version_id,
+                    tenant_id,
+                    mapping_version_id,
+                ),
+            )
+        else:
+            cursor.execute(
+                "SELECT COALESCE(MAX(version_no), 0) + 1 "
+                "FROM map.mapping_version WHERE mapping_id = %s;",
+                (mapping_id,),
+            )
+            mapping_version_no = int(cursor.fetchone()[0])
+            cursor.execute(
+                """
+                INSERT INTO map.mapping_version (
+                    tenant_id, mapping_id, version_no,
+                    primary_source_dataset_id,
+                    primary_source_schema_version_id, target_dataset_id,
+                    target_schema_version_id, datatype_mapping_set_id,
+                    load_type_code, load_strategy_code, status_code, config_hash
                 )
-                VALUES (%s, %s, %s, 'DIRECT', 'KEEP', 'NONE', 'NA', %s)
-                RETURNING mapping_field_id;
+                VALUES (%s, %s, %s, %s, %s, %s, %s, %s,
+                        'FULL', 'TRUNCATE_INSERT', 'DRAFT', %s)
+                RETURNING mapping_version_id;
+                """,
+                (
+                    tenant_id,
+                    mapping_id,
+                    mapping_version_no,
+                    source_dataset_id,
+                    source_schema_version_id,
+                    target_dataset_id,
+                    target_schema_version_id,
+                    datatype_mapping_set_id,
+                    mapping_hash,
+                ),
+            )
+            mapping_version_id = int(cursor.fetchone()[0])
+            mapping_status = "DRAFT"
+            created = True
+            cursor.execute(
+                """
+                INSERT INTO map.mapping_source (
+                    tenant_id, mapping_version_id, dataset_id, schema_version_id,
+                    source_alias, sequence_no, is_primary
+                )
+                VALUES (%s, %s, %s, %s, 'src', 1, TRUE);
                 """,
                 (
                     tenant_id,
                     mapping_version_id,
-                    target_field["field_id"],
-                    source_field["ordinal_no"],
+                    source_dataset_id,
+                    source_schema_version_id,
                 ),
             )
-            mapping_field_id = int(cursor.fetchone()[0])
+            # Initial creation deliberately has no column insert loop. The
+            # reconciliation function below is the only owner of mapping writes.
+            # This prevents a newly discovered schema version from recreating
+            # every source column merely because its catalog field IDs changed.
             cursor.execute(
                 """
-                INSERT INTO map.mapping_field_input (
-                    tenant_id, mapping_field_id, source_field_id,
-                    source_alias, input_role_code, ordinal_no
+                INSERT INTO ingest.load_config (
+                    mapping_version_id, load_type_code, batch_size,
+                    truncate_before_load, is_active
                 )
-                VALUES (%s, %s, %s, 'src', 'PRIMARY', 1);
+                VALUES (%s, 'FULL_LOAD', %s, TRUE, TRUE);
                 """,
-                (tenant_id, mapping_field_id, source_field["field_id"]),
+                (mapping_version_id, batch_size),
             )
-        cursor.execute(
-            """
-            INSERT INTO ingest.load_config (
-                mapping_version_id, load_type_code, batch_size,
-                truncate_before_load, is_active
+            cursor.execute(
+                """
+                INSERT INTO ingest.target_load_config (
+                    mapping_version_id, tenant_id, load_method_code, commit_size,
+                    auto_create_target, alter_target_policy_code,
+                    transaction_mode_code, write_timeout_seconds,
+                    target_prepare_action_code, target_schema_policy_code,
+                    constraint_apply_policy_code, index_apply_policy_code
+                )
+                VALUES (
+                    %s, %s, 'AUTO', NULL, FALSE, 'BLOCK', 'AUTO', 600,
+                    'TRUNCATE', 'CREATE_IF_MISSING',
+                    'APPLY_AFTER_LOAD', 'APPLY_AFTER_LOAD'
+                );
+                """,
+                (mapping_version_id, tenant_id),
             )
-            VALUES (%s, 'FULL_LOAD', %s, TRUE, TRUE);
-            """,
-            (mapping_version_id, batch_size),
-        )
-        cursor.execute(
-            """
-            INSERT INTO ingest.target_load_config (
-                mapping_version_id, tenant_id, load_method_code, commit_size,
-                auto_create_target, alter_target_policy_code,
-                transaction_mode_code, write_timeout_seconds,
-                target_prepare_action_code, target_schema_policy_code,
-                constraint_apply_policy_code, index_apply_policy_code
-            )
-            VALUES (
-                %s, %s, 'AUTO', NULL, FALSE, 'BLOCK', 'AUTO', 600,
-                'TRUNCATE', 'CREATE_IF_MISSING',
-                'APPLY_AFTER_LOAD', 'APPLY_AFTER_LOAD'
-            );
-            """,
-            (mapping_version_id, tenant_id),
-        )
+
+    _ensure_mapping_field_records(
+        cursor,
+        tenant_id=tenant_id,
+        mapping_version_id=mapping_version_id,
+        source_fields=source_fields,
+        target_fields=target_fields,
+        batch_size=batch_size,
+        mapping_id=mapping_id,
+    )
 
     pipeline_code = _identifier_code("FULL_PIPELINE", mapping_code)
     cursor.execute(
@@ -1249,9 +1528,11 @@ def _print_target_preparation(
     for item in preparations:
         if not item.source_columns:
             continue
+        source_columns = _full_load_columns(item.source_columns)
+        target_columns = _full_load_columns(item.target_columns)
         target_by_name = {
             column["column_name"]: column
-            for column in item.target_columns
+            for column in target_columns
         }
         source_rows = [
             [
@@ -1272,7 +1553,7 @@ def _print_target_preparation(
                     )
                 ),
             ]
-            for column in item.source_columns
+            for column in source_columns
         ]
         print(f"\nSOURCE/TARGET METADATA: {item.table_name}")
         for line in _format_table(
@@ -1368,8 +1649,8 @@ def main() -> int:
                 metadata = _onboard_table(
                     source_metadata=source_metadata,
                     target_metadata=target_metadata,
-                    source_columns=prep.source_columns,
-                    target_columns=prep.target_columns,
+                    source_columns=_full_load_columns(prep.source_columns),
+                    target_columns=_full_load_columns(prep.target_columns),
                     source_schema=args.source_schema,
                     target_schema=args.target_schema,
                     table_name=table_name,
