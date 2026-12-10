@@ -92,3 +92,28 @@ def parent_first_order(
     if len(result) != len(names):
         raise ValueError("A cycle was detected in table dependencies.")
     return result
+
+
+def dependency_batches(
+    tables: list[str],
+    parent_map: dict[str, set[str]],
+) -> list[list[str]]:
+    graph = build_dependency_graph(parent_map)
+    names = {table.casefold(): table for table in tables}
+    remaining = set(names)
+    dependencies = {
+        name: graph.get(name, set()) & names.keys()
+        for name in names
+    }
+
+    batches: list[list[str]] = []
+    while remaining:
+        ready = [
+            name for name in names
+            if name in remaining and not dependencies[name] & remaining
+        ]
+        if not ready:
+            raise ValueError("A cycle was detected in table dependencies.")
+        batches.append([names[name] for name in ready])
+        remaining.difference_update(ready)
+    return batches

@@ -142,6 +142,7 @@ def main() -> int:
             "--project-id", str(project_id),
             "--environment-id", str(environment_id),
             "--batch-size", str(config.batch_size),
+            "--max-workers", str(config.max_workers),
             "--execute",
         ]
         command.extend(["--tables", *selected])
